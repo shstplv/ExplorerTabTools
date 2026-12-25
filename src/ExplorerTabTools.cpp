@@ -460,7 +460,7 @@ void finishNewWindow() {
     NewWindow entry = pendingWindows.front();
     pendingWindows.pop_front();
     bool exists = explorerFrame(entry.frame);
-    if (windowHook && exists) readyFrames.insert(entry.frame);
+    if (windowHook && exists && IsWindowVisible(entry.frame)) readyFrames.insert(entry.frame);
     if (entry.transparent && exists) {
         // Если перенос не удался, исходное окно снова должно быть видно.
         SetLayeredWindowAttributes(entry.frame, 0, 255, LWA_ALPHA);
@@ -484,10 +484,12 @@ void CALLBACK windowChanged(HWINEVENTHOOK hook, DWORD event, HWND frame, LONG ob
     wchar_t name[64];
     if (!GetClassNameW(frame, name, ARRAYSIZE(name))) return;
     if (!wcscmp(name, L"DragVisualWindow") || (!drag.visual && !wcscmp(name, L"DragWindow"))) {
-        beginTabDrag(frame);
+        if (event == EVENT_OBJECT_CREATE) beginTabDrag(frame);
         return;
     }
     if (wcscmp(name, L"CabinetWClass") || GetAncestor(frame, GA_ROOT) != frame || readyFrames.count(frame)) return;
+    // Проводник может заранее создать скрытое окно. Ждём его показа, не задерживая очередь.
+    if (event == EVENT_OBJECT_CREATE && !IsWindowVisible(frame)) return;
     for (const auto& entry : pendingWindows)
         if (entry.frame == frame) return;
     if (pendingWindows.empty() && !SetTimer(appWindow, autoTabsTimer, 60, nullptr)) {
@@ -506,13 +508,13 @@ void CALLBACK windowChanged(HWINEVENTHOOK hook, DWORD event, HWND frame, LONG ob
 
 bool watchNewWindows(bool enable) {
     if (enable && !windowHook) {
-        windowHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, nullptr,
+        windowHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, nullptr,
             windowChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if (!windowHook) return false;
-        // Учитываем и открытые окна на других рабочих столах, когда пользователь вернётся к ним.
+        // Скрытые заготовки ещё не открывались. Окна других рабочих столов сохраняют WS_VISIBLE.
         for (HWND frame = FindWindowExW(nullptr, nullptr, L"CabinetWClass", nullptr); frame;
              frame = FindWindowExW(nullptr, frame, L"CabinetWClass", nullptr))
-            readyFrames.insert(frame);
+            if (IsWindowVisible(frame)) readyFrames.insert(frame);
     } else if (!enable && windowHook) {
         UnhookWinEvent(windowHook);
         windowHook = nullptr;
