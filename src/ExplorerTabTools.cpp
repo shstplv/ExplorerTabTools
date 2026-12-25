@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <exdisp.h>
+#include <shldisp.h>
+#include <shdispid.h>
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -19,6 +21,7 @@
 using Microsoft::WRL::ComPtr;
 constexpr UINT Duplicate = WM_APP + 1, TrayEvent = WM_APP + 2, Merge = WM_APP + 3;
 constexpr UINT CaptureDragFolder = WM_APP + 4;
+constexpr UINT FocusChanged = WM_APP + 5, SelectionChanged = WM_APP + 6;
 constexpr UINT ExplorerNewTab = 0xA21B, ExplorerCloseTab = 0xA021, ExplorerSelectTab = 0xA221;
 HWND appWindow;
 NOTIFYICONDATAW tray = {sizeof(tray)};
@@ -156,9 +159,15 @@ bool installKeyboardHook() {
     return true;
 }
 
-void CALLBACK foregroundChanged(HWINEVENTHOOK, DWORD, HWND frame, LONG, LONG, DWORD, DWORD) {
+void CALLBACK foregroundChanged(HWINEVENTHOOK, DWORD, HWND frame, LONG, LONG, DWORD, DWORD time) {
+    // Учитываем и первый уход из уже открытого Проводника после запуска.
+    static bool wasExplorer = true;
+    bool isExplorer = explorerFrame(frame);
+    if (isExplorer || wasExplorer)
+        PostMessageW(appWindow, FocusChanged, reinterpret_cast<WPARAM>(isExplorer ? frame : nullptr), time);
+    wasExplorer = isExplorer;
     // После тайм-аута Windows может снять перехват без уведомления.
-    if (frame == GetForegroundWindow() && explorerFrame(frame)) installKeyboardHook();
+    if (frame == GetForegroundWindow() && isExplorer) installKeyboardHook();
 }
 
 DWORD WINAPI listen(void*) {
@@ -357,7 +366,7 @@ struct TabDrag {
 };
 
 TabDrag drag{};
-constexpr UINT_PTR autoTabsTimer = 1;
+constexpr UINT_PTR autoTabsTimer = 1, watchTabsTimer = 3, revealTabTimer = 4;
 HWINEVENTHOOK windowHook;
 bool openAsTabs;
 bool reuseOpenTab;
@@ -465,6 +474,131 @@ void activateFolderWindow(HWND source, HWND target) {
     AttachThreadInput(currentThread, sourceThread, FALSE);
 }
 
+// Папка уже открыта в неактивной вкладке: «Показать в папке» выводит окно вперёд и выделяет
+// в ней файл, но вкладку не переключает и нового окна не создаёт. Поэтому, пока Проводник
+// не в фокусе, следим за выделением в его вкладках.
+class SelectionSink : public IDispatch {
+public:
+    explicit SelectionSink(HWND handle) : tab(handle) {}
+    STDMETHODIMP QueryInterface(REFIID id, void** object) override {
+        if (!object) return E_POINTER;
+        if (id != IID_IUnknown && id != IID_IDispatch && id != DIID_DShellFolderViewEvents) {
+            *object = nullptr;
+            return E_NOINTERFACE;
+        }
+        *object = static_cast<IDispatch*>(this);
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&references); }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG left = InterlockedDecrement(&references);
+        if (!left) delete this;
+        return left;
+    }
+    STDMETHODIMP GetTypeInfoCount(UINT* count) override { *count = 0; return S_OK; }
+    STDMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override { return E_NOTIMPL; }
+    STDMETHODIMP Invoke(DISPID id, REFIID, LCID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*, UINT*) override {
+        if (id == DISPID_SELECTIONCHANGED)
+            PostMessageW(appWindow, SelectionChanged, reinterpret_cast<WPARAM>(tab), GetTickCount());
+        return S_OK;
+    }
+private:
+    ~SelectionSink() = default;
+    LONG references = 1;
+    HWND tab;
+};
+
+struct TabWatch {
+    ComPtr<IConnectionPoint> point;
+    DWORD cookie = 0;
+};
+std::vector<TabWatch> tabWatches;
+HWND focusedFrame, shownTab;
+DWORD focusedAt, shownAt;
+
+void disconnectTabs() {
+    // Unadvise может обрабатывать входящие сообщения COM.
+    auto previous = std::exchange(tabWatches, {});
+    for (auto& watch : previous) watch.point->Unadvise(watch.cookie);
+}
+
+void stopTabWatches() {
+    KillTimer(appWindow, watchTabsTimer);
+    KillTimer(appWindow, revealTabTimer);
+    focusedFrame = shownTab = nullptr;
+    disconnectTabs();
+}
+
+void watchBackgroundTabs() {
+    disconnectTabs();
+    if (!windowHook || !reuseOpenTab || readyFrames.empty()) return;
+    auto windows = shellWindows();
+    if (!windows) return;
+    std::vector<TabWatch> watches;
+    HWND foreground = GetForegroundWindow();
+    long count = 0;
+    windows->get_Count(&count);
+    for (long i = 0; i < count; ++i) {
+        auto tab = shellTabAt(windows.Get(), i);
+        HWND frame = tab.handle ? GetParent(tab.handle) : nullptr;
+        // В окне с фокусом выделение меняет сам пользователь.
+        // WS_VISIBLE может быть установлен сразу у нескольких вкладок.
+        if (!frame || frame == foreground || !readyFrames.count(frame) || activeTab(frame) == tab.handle) continue;
+        ComPtr<IShellView> view;
+        ComPtr<IDispatch> folder;
+        ComPtr<IConnectionPointContainer> container;
+        TabWatch watch{};
+        if (FAILED(tab.browser->QueryActiveShellView(&view)) ||
+            FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&folder))) || !folder ||
+            FAILED(folder.As(&container)) ||
+            FAILED(container->FindConnectionPoint(DIID_DShellFolderViewEvents, &watch.point))) continue;
+        ComPtr<IDispatch> sink;
+        sink.Attach(new SelectionSink(tab.handle));
+        if (SUCCEEDED(watch.point->Advise(sink.Get(), &watch.cookie))) watches.push_back(std::move(watch));
+    }
+    tabWatches = std::move(watches);
+    if (!windowHook || !reuseOpenTab) stopTabWatches();
+}
+
+void checkShownTab() {
+    // Копирование и переименование тоже меняют выделение, но не выводят окно вперёд.
+    constexpr DWORD maximumGap = 1000;
+    if (reuseOpenTab && shownTab && focusedFrame && GetParent(shownTab) == focusedFrame &&
+        (shownAt - focusedAt <= maximumGap || focusedAt - shownAt <= maximumGap))
+        SetTimer(appWindow, revealTabTimer, 10, nullptr);
+}
+
+void revealShownTab() {
+    HWND tab = std::exchange(shownTab, nullptr);
+    if (!windowHook || !reuseOpenTab || GetTickCount() - focusedAt > 1200 ||
+        GetTickCount() - shownAt > 1200) return;
+    HWND frame = tab ? GetParent(tab) : nullptr;
+    if (!frame || frame != focusedFrame || frame != GetForegroundWindow() || !readyFrames.count(frame) ||
+        !IsWindowEnabled(frame) || activeTab(frame) == tab) return;
+    auto windows = shellWindows();
+    if (!windows) return;
+    TabMatch match{frame, tab, 0};
+    ComPtr<IShellBrowser> browser;
+    long count = 0;
+    windows->get_Count(&count);
+    for (long i = 0; i < count && !browser; ++i) {
+        auto entry = shellTabAt(windows.Get(), i);
+        if (!entry.handle || GetParent(entry.handle) != frame) continue;
+        ++match.position;
+        if (entry.handle == tab) browser = entry.browser;
+    }
+    ComPtr<IShellView> view;
+    ComPtr<IFolderView> folder;
+    int selected = 0;
+    if (!browser || FAILED(browser->QueryActiveShellView(&view)) || FAILED(view.As(&folder)) ||
+        FAILED(folder->ItemCount(SVGIO_SELECTION, &selected)) || !selected) return;
+    if (reuseOpenTab && windowHook && frame == GetForegroundWindow() && focusedFrame == frame &&
+        GetTickCount() - focusedAt <= 1200 && GetParent(tab) == frame)
+        selectExistingTab(match);
+}
+
 void finishNewWindow() {
     NewWindow entry = pendingWindows.front();
     pendingWindows.pop_front();
@@ -527,6 +661,7 @@ bool watchNewWindows(bool enable) {
     } else if (!enable && windowHook) {
         UnhookWinEvent(windowHook);
         windowHook = nullptr;
+        stopTabWatches();
         drag = {};
         readyFrames.clear();
         while (!pendingWindows.empty()) finishNewWindow();
@@ -542,6 +677,8 @@ bool toggleWindowSetting(const wchar_t* name, bool& option, bool otherOption) {
         return false;
     }
     option = enable;
+    if (reuseOpenTab) SetTimer(appWindow, watchTabsTimer, 100, nullptr);
+    else stopTabWatches();
     return true;
 }
 
@@ -776,7 +913,28 @@ LRESULT CALLBACK events(HWND window, UINT msg, WPARAM w, LPARAM l) {
             busy = true;
             processNewWindow();
             busy = false;
+        } else if ((w == watchTabsTimer || w == revealTabTimer) && !busy) {
+            KillTimer(window, w);
+            busy = true;
+            if (w == watchTabsTimer) watchBackgroundTabs();
+            else revealShownTab();
+            busy = false;
         }
+        return 0;
+    case FocusChanged:
+        if (!windowHook || !reuseOpenTab) return 0;
+        focusedFrame = reinterpret_cast<HWND>(w);
+        focusedAt = static_cast<DWORD>(l);
+        if (!focusedFrame) shownTab = nullptr;
+        checkShownTab();
+        // После возврата в Проводник ещё ждём выделение, затем снимаем наблюдение с этого окна.
+        SetTimer(window, watchTabsTimer, focusedFrame ? 1500 : 30, nullptr);
+        return 0;
+    case SelectionChanged:
+        if (!windowHook || !reuseOpenTab) return 0;
+        shownTab = reinterpret_cast<HWND>(w);
+        shownAt = static_cast<DWORD>(l);
+        checkShownTab();
         return 0;
     case Duplicate:
     case Merge: {
@@ -851,6 +1009,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         openAsTabs = reuseOpenTab = false;
         warn(L"Не удалось включить обработку новых окон Проводника.");
     }
+    if (reuseOpenTab) SetTimer(appWindow, watchTabsTimer, 100, nullptr);
     DWORD threadId;
     HANDLE thread = CreateThread(nullptr, 0, listen, nullptr, 0, &threadId);
     if (!thread) return 1;
