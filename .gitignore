@@ -1,0 +1,10 @@
+/ExplorerTabTools.exe
+/build/
+/.vs/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.user
+Thumbs.db
+Desktop.ini
