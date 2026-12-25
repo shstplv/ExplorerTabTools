@@ -232,8 +232,17 @@ FolderId currentFolder(IShellBrowser* browser) {
 bool sameFolder(PCIDLIST_ABSOLUTE first, PCIDLIST_ABSOLUTE second) {
     if (ILIsEqual(first, second)) return true;
     ComPtr<IShellFolder> desktop;
-    return SUCCEEDED(SHGetDesktopFolder(&desktop)) &&
-           desktop->CompareIDs(SHCIDS_CANONICALONLY, first, second) == S_OK;
+    if (SUCCEEDED(SHGetDesktopFolder(&desktop)) &&
+        desktop->CompareIDs(SHCIDS_CANONICALONLY, first, second) == S_OK) return true;
+    // Проводник и оболочка могут выдавать разные PIDL для одного пути.
+    // Для виртуальных папок остаётся только сравнение выше.
+    PWSTR a = nullptr, b = nullptr;
+    bool equal = SUCCEEDED(SHGetNameFromIDList(first, SIGDN_FILESYSPATH, &a)) &&
+                 SUCCEEDED(SHGetNameFromIDList(second, SIGDN_FILESYSPATH, &b)) &&
+                 a && b && *a && !wcscmp(a, b);
+    CoTaskMemFree(a);
+    CoTaskMemFree(b);
+    return equal;
 }
 
 bool showsFolder(IShellBrowser* browser, PCIDLIST_ABSOLUTE expected) {
